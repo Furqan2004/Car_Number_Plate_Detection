@@ -34,7 +34,6 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Response
 from fastapi.responses import FileResponse
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 # Ensure backend/src directory is in the Python path
@@ -48,16 +47,6 @@ from tracker import PlateTracker, clean_plate_text
 
 # Initialize FastAPI App
 app = FastAPI(title="ANPR Pipeline API", version="1.0.0")
-
-# CORS Setup
-allowed_origins = os.getenv("CORS_ORIGINS", "*").split(",")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # Load Configuration
 config_path = backend_root / "config.json"
