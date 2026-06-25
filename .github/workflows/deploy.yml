@@ -3,7 +3,7 @@ name: Deploy Frontend
 on:
   push:
     branches:
-      - main   # change to master if your branch is still master
+      - main
 
 permissions:
   contents: read
@@ -35,6 +35,8 @@ jobs:
         run: npm ci
 
       - name: Build frontend
+        env:
+          VITE_API_URL: https://furqan-2004-car-number-backend.hf.space
         run: npm run build
 
       - name: Upload artifact
@@ -51,6 +53,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Deploy
+      - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
