@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import "./App.css";
 
-const API_URL = "/api";
+const API_URL = import.meta.env.VITE_API_URL || (window.location.hostname.includes("github.io") ? "https://furqan-2004-car-number-backend.hf.space" : "/api");
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("dashboard");

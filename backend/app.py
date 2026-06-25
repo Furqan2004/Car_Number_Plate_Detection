@@ -48,6 +48,16 @@ from tracker import PlateTracker, clean_plate_text
 # Initialize FastAPI App
 app = FastAPI(title="ANPR Pipeline API", version="1.0.0")
 
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # Load Configuration
 config_path = backend_root / "config.json"
 cfg = {}
@@ -784,3 +794,10 @@ def stop_server():
     import signal
     os.kill(os.getpid(), signal.SIGTERM)
     return {"message": "Server is shutting down..."}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    import os
+    port = int(os.environ.get("PORT", 7860))
+    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)
