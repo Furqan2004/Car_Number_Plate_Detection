@@ -67,12 +67,26 @@ weights_abs = str(backend_root / weights_rel)
 print(f"[FASTAPI] Loading weights from: {weights_abs}")
 cfg.setdefault("yolo", {})["model_path"] = weights_abs
 
+# Determine CPU/GPU device dynamically (Remove config hardcoding as requested)
+import torch
+is_cuda = torch.cuda.is_available()
+device = "cuda" if is_cuda else "cpu"
+print(f"[FASTAPI] Auto-selected device: {device} (CUDA Available: {is_cuda})")
+
+if is_cuda:
+    try:
+        import torch.backends.cudnn as cudnn
+        cudnn.benchmark = True
+        print("[FASTAPI] Enabled torch.backends.cudnn.benchmark = True for optimal CUDA efficiency")
+    except Exception as e:
+        print(f"[FASTAPI] Could not set cudnn.benchmark: {e}")
+
 # Initialize Models
 detector = PlateDetector(
     model_path=weights_abs,
     confidence=yolo_cfg.get("confidence", 0.45),
     iou=yolo_cfg.get("iou_threshold", 0.5),
-    device=yolo_cfg.get("device", "cpu"),
+    device=device,
     classes=yolo_cfg.get("classes"),
     imgsz=yolo_cfg.get("imgsz", 640),
 )
@@ -82,13 +96,14 @@ ocr = PlateOCR(
     tier2_min_pct=cfg.get("ocr", {}).get("tier2_min_pct", 50.0),
     resize_min_dim=cfg.get("ocr", {}).get("resize_min_dim", 1200),
     resize_max_dim=cfg.get("ocr", {}).get("resize_max_dim", 4000),
+    use_cuda=is_cuda,
 )
 
 visualizer = PlateVisualizer(cfg.get("visualization", {}))
 
 # In-memory dictionary to store real-time tracking sessions
 sessions: Dict[str, dict] = {}
-SESSION_TIMEOUT_SECONDS = 300  # 5 minutes
+SESSION_TIMEOUT_SECONDS = cfg.get("retention", {}).get("session_timeout_seconds", 300)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -101,6 +116,12 @@ class SingleFrameRequest(BaseModel):
 
 class RealtimeFrameRequest(BaseModel):
     image_base64: str
+    session_id: str
+    finalize: bool = False
+
+
+class RealtimeBatchRequest(BaseModel):
+    images_base64: list[str]
     session_id: str
     finalize: bool = False
 
@@ -156,6 +177,14 @@ def save_session_data(tracker: PlateTracker, session_id: str) -> list[dict]:
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(sessions_data, f, indent=2, ensure_ascii=False)
 
+    # Append to the global records.json file if configured
+    try:
+        json_file_rel = cfg.get("output", {}).get("json_file", "output/records.json")
+        json_file_abs = str(backend_root / json_file_rel)
+        save_json(sessions_data, json_file_abs)
+    except Exception as e:
+        print(f"[FASTAPI] Error appending to global records.json: {e}")
+
     print(f"[FASTAPI] Finalized session {session_id}. Saved records to {json_path}")
     return sessions_data
 
@@ -173,9 +202,11 @@ def remove_file(path: str):
 def cleanup_inactive_sessions():
     """Scan and remove tracking sessions that have been idle for too long."""
     now = time.time()
+    retention_cfg = cfg.get("retention", {})
+    session_timeout = retention_cfg.get("session_timeout_seconds", 300)
     for sid in list(sessions.keys()):
         sess = sessions[sid]
-        if now - sess["last_active"] > SESSION_TIMEOUT_SECONDS:
+        if now - sess["last_active"] > session_timeout:
             print(f"[FASTAPI] Cleaning up inactive session: {sid}")
             try:
                 if sess["video_writer"] is not None:
@@ -220,17 +251,18 @@ def resolve_best_texts(detections: list, ocr_results: list[dict], tracker: Plate
 # ────────────────────────────────────────────────────────────────────────────
 
 def perform_retention_cleanup():
-    """Scans output/ directory and purges files & JSON records older than 15 minutes."""
+    """Scans output/ directory and purges files & JSON records older than configured age."""
     now = time.time()
-    retention_period = 900  # 15 minutes
+    retention_cfg = cfg.get("retention", {})
+    retention_period = retention_cfg.get("file_max_age_seconds", 900)
     
     output_dir = backend_root / "output"
     if not output_dir.exists():
         return
         
-    print("[CLEANUP-DAEMON] Running 15-minute data retention sweep...")
+    print(f"[CLEANUP-DAEMON] Running data retention sweep (Max age: {retention_period}s)...")
     
-    # 1. Clean output files older than 15 minutes
+    # 1. Clean output files older than retention period
     for item in output_dir.iterdir():
         if item.is_file():
             mtime = item.stat().st_mtime
@@ -241,7 +273,7 @@ def perform_retention_cleanup():
                 except Exception as e:
                     print(f"[CLEANUP-DAEMON] Error deleting {item.name}: {e}")
                     
-    # 2. Clean JSON records inside records.json older than 15 minutes
+    # 2. Clean JSON records inside records.json older than retention period
     records_path = output_dir / "records.json"
     if records_path.exists():
         try:
@@ -276,7 +308,11 @@ def start_retention_cleanup_thread():
                 perform_retention_cleanup()
             except Exception as e:
                 print(f"[CLEANUP-DAEMON] Error inside cleanup thread: {e}")
-            time.sleep(300)  # Sleep for 5 minutes
+            
+            # Sleep dynamically based on config setting
+            retention_cfg = cfg.get("retention", {})
+            interval = retention_cfg.get("cleanup_interval_seconds", 300)
+            time.sleep(interval)
 
     t = threading.Thread(target=run_cleanup, daemon=True)
     t.start()
@@ -338,7 +374,10 @@ def process_realtime_frame(request: RealtimeFrameRequest, background_tasks: Back
             "frame_idx": 0,
             "last_active": time.time(),
             "video_writer": None,
-            "video_path": None
+            "video_path": None,
+            "last_detections": [],
+            "last_ocr_results": [],
+            "last_processed_idx": -1
         }
 
     sess = sessions[sid]
@@ -357,21 +396,49 @@ def process_realtime_frame(request: RealtimeFrameRequest, background_tasks: Back
         fourcc = cv2.VideoWriter_fourcc(*"XVID")
         sess["video_writer"] = cv2.VideoWriter(sess["video_path"], fourcc, 15.0, (fw, fh))
 
-    # Detect & track (DeepSORT)
-    detections = detector.detect(frame, use_tracker=False)
-    detections = tracker.update(detections, frame_idx, frame)
+    # Frame rate skip control for live stream (default to 15.0 FPS)
+    fps_orig = 15.0
+    fps_to_process = cfg.get("fps_to_process") or cfg.get("source", {}).get("fps_to_process")
+    if fps_to_process is not None:
+        frame_interval = max(1, int(round(fps_orig / fps_to_process)))
+    else:
+        frame_interval = 1
 
-    ocr_results = []
-    for det in detections:
-        ocr_res = ocr.read_plate(det.crop_bgr)
-        ocr_results.append(ocr_res)
-        tracker.add_ocr_result(det.track_id, frame_idx, ocr_res)
+    should_process = (frame_idx % frame_interval == 0)
+
+    # Lazy-init keys if not present
+    sess.setdefault("last_detections", [])
+    sess.setdefault("last_ocr_results", [])
+    sess.setdefault("last_processed_idx", -1)
+
+    if should_process:
+        # Detect & track (DeepSORT)
+        detections = detector.detect(frame, use_tracker=False)
+        detections = tracker.update(detections, frame_idx, frame)
+
+        ocr_results = []
+        for det in detections:
+            ocr_res = ocr.read_plate(det.crop_bgr)
+            ocr_results.append(ocr_res)
+            tracker.add_ocr_result(det.track_id, frame_idx, ocr_res)
+
+        sess["last_detections"] = detections
+        sess["last_ocr_results"] = ocr_results
+        sess["last_processed_idx"] = frame_idx
+    else:
+        # Carry forward tracks for skipped frame to maintain session tracking continuity
+        if sess["last_processed_idx"] != -1:
+            tracker.duplicate_last_frame(sess["last_processed_idx"], frame_idx)
+
+        # Carry forward previous detections & OCR outputs
+        detections = sess["last_detections"]
+        ocr_results = sess["last_ocr_results"]
 
     # Overwrite frame texts with the session's overall best text
     resolved_ocr_results = resolve_best_texts(detections, ocr_results, tracker)
     annotated = visualizer.draw_frame(frame, detections, resolved_ocr_results)
 
-    # Write frame to session video
+    # Write frame to session video (forces all frames to write so none are missed)
     sess["video_writer"].write(annotated)
     sess["frame_idx"] += 1
 
@@ -386,9 +453,8 @@ def process_realtime_frame(request: RealtimeFrameRequest, background_tasks: Back
         # Delete from active sessions
         del sessions[sid]
         
-        # Schedule video file deletion after transmission
-        background_tasks.add_task(remove_file, video_path)
-        
+        # We do NOT delete the video path here to avoid premature transmission failures.
+        # It is instead handled safely by the 15-minute background retention cleanup thread.
         return FileResponse(
             path=video_path,
             media_type="video/x-msvideo",
@@ -400,6 +466,124 @@ def process_realtime_frame(request: RealtimeFrameRequest, background_tasks: Back
     return Response(content=buffer.tobytes(), media_type="image/jpeg")
 
 
+@app.post("/process-realtime-batch")
+def process_realtime_batch(request: RealtimeBatchRequest, background_tasks: BackgroundTasks):
+    """
+    Process a batch of stream frames under session IDs.
+    Returns the last processed JPEG frame during stream, or compiled AVI video file when finalized.
+    """
+    background_tasks.add_task(cleanup_inactive_sessions)
+
+    sid = request.session_id
+    if sid not in sessions:
+        sessions[sid] = {
+            "tracker": PlateTracker(max_age=100),
+            "frame_idx": 0,
+            "last_active": time.time(),
+            "video_writer": None,
+            "video_path": None,
+            "last_detections": [],
+            "last_ocr_results": [],
+            "last_processed_idx": -1
+        }
+
+    sess = sessions[sid]
+    sess["last_active"] = time.time()
+    tracker = sess["tracker"]
+
+    # Frame rate skip control for live stream (default to 15.0 FPS)
+    fps_orig = 15.0
+    fps_to_process = cfg.get("fps_to_process") or cfg.get("source", {}).get("fps_to_process")
+    if fps_to_process is not None:
+        frame_interval = max(1, int(round(fps_orig / fps_to_process)))
+    else:
+        frame_interval = 1
+
+    last_annotated_bytes = None
+
+    for img_b64 in request.images_base64:
+        frame = decode_base64_image(img_b64)
+        fh, fw = frame.shape[:2]
+
+        # Initialize video writer on the first frame of this session
+        if sess["video_writer"] is None:
+            output_dir = backend_root / "output"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            sess["video_path"] = str(output_dir / f"{sid}_processed.avi")
+            fourcc = cv2.VideoWriter_fourcc(*"XVID")
+            sess["video_writer"] = cv2.VideoWriter(sess["video_path"], fourcc, 15.0, (fw, fh))
+
+        frame_idx = sess["frame_idx"]
+        should_process = (frame_idx % frame_interval == 0)
+
+        # Lazy-init keys if not present
+        sess.setdefault("last_detections", [])
+        sess.setdefault("last_ocr_results", [])
+        sess.setdefault("last_processed_idx", -1)
+
+        if should_process:
+            # Detect & track (DeepSORT)
+            detections = detector.detect(frame, use_tracker=False)
+            detections = tracker.update(detections, frame_idx, frame)
+
+            ocr_results = []
+            for det in detections:
+                ocr_res = ocr.read_plate(det.crop_bgr)
+                ocr_results.append(ocr_res)
+                tracker.add_ocr_result(det.track_id, frame_idx, ocr_res)
+
+            sess["last_detections"] = detections
+            sess["last_ocr_results"] = ocr_results
+            sess["last_processed_idx"] = frame_idx
+        else:
+            # Carry forward tracks for skipped frame to maintain session tracking continuity
+            if sess["last_processed_idx"] != -1:
+                tracker.duplicate_last_frame(sess["last_processed_idx"], frame_idx)
+
+            # Carry forward previous detections & OCR outputs
+            detections = sess["last_detections"]
+            ocr_results = sess["last_ocr_results"]
+
+        # Overwrite frame texts with the session's overall best text
+        resolved_ocr_results = resolve_best_texts(detections, ocr_results, tracker)
+        annotated = visualizer.draw_frame(frame, detections, resolved_ocr_results)
+
+        # Write frame to session video (forces all frames to write so none are missed)
+        sess["video_writer"].write(annotated)
+        sess["frame_idx"] += 1
+
+        # Keep track of the last annotated frame bytes in the batch to return for frontend preview
+        _, buffer = cv2.imencode(".jpg", annotated)
+        last_annotated_bytes = buffer.tobytes()
+
+    # Check if finalization is requested in this batch request
+    if request.finalize:
+        if sess["video_writer"] is not None:
+            sess["video_writer"].release()
+            sess["video_writer"] = None
+        
+        save_session_data(tracker, sid)
+        video_path = sess["video_path"]
+        
+        # Delete from active sessions
+        if sid in sessions:
+            del sessions[sid]
+        
+        # We do NOT delete the video path here to avoid premature transmission failures.
+        # It is instead handled safely by the 15-minute background retention cleanup thread.
+        return FileResponse(
+            path=video_path,
+            media_type="video/x-msvideo",
+            filename=f"{sid}_processed.avi"
+        )
+
+    # Encode and return binary image for realtime stream display (last frame in the batch)
+    if last_annotated_bytes is not None:
+        return Response(content=last_annotated_bytes, media_type="image/jpeg")
+    
+    return Response(content=b"", media_type="image/jpeg")
+
+
 @app.post("/finalize")
 def finalize_session(request: FinalizeRequest, background_tasks: BackgroundTasks):
     """Explicitly finalize a session, save logs, release writers, and return the compiled AVI video file."""
@@ -408,7 +592,8 @@ def finalize_session(request: FinalizeRequest, background_tasks: BackgroundTasks
         output_dir = backend_root / "output"
         video_path = output_dir / f"{sid}_processed.avi"
         if video_path.exists():
-            background_tasks.add_task(remove_file, str(video_path))
+            # We do NOT clean up here to prevent early connection drops.
+            # Kept in output/ and deleted by 15-minute background retention sweeps.
             return FileResponse(
                 path=str(video_path),
                 media_type="video/x-msvideo",
@@ -427,9 +612,6 @@ def finalize_session(request: FinalizeRequest, background_tasks: BackgroundTasks
     video_path = sess["video_path"]
     
     del sessions[sid]
-    
-    # Schedule deletion of file after send completes
-    background_tasks.add_task(remove_file, video_path)
 
     return FileResponse(
         path=video_path,
@@ -441,8 +623,10 @@ def finalize_session(request: FinalizeRequest, background_tasks: BackgroundTasks
 @app.post("/process-video")
 def process_video_endpoint(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     """Upload a video file, process it through the DeepSORT + OCR pipeline, and return the annotated AVI file."""
-    temp_in = backend_root / f"temp_in_{int(time.time())}_{file.filename}"
-    temp_out_avi = backend_root / f"temp_out_{int(time.time())}.avi"
+    output_dir = backend_root / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    temp_in = output_dir / f"temp_in_{int(time.time())}_{file.filename}"
+    temp_out_avi = output_dir / f"temp_out_{int(time.time())}.avi"
     
     try:
         # Save uploaded file
@@ -516,9 +700,46 @@ def process_video_endpoint(background_tasks: BackgroundTasks, file: UploadFile =
         cap.release()
         writer.release()
         
-        # Schedule cleanup of temp video file
-        background_tasks.add_task(remove_file, str(temp_out_avi))
-        
+        # Compile and save JSON records
+        video_records = []
+        for track_id, track in sorted(tracker.tracks.items()):
+            best_tier1 = track.get_best_text("tier1_text")
+            best_tier2 = track.get_best_text("tier2_text")
+            best_tier3 = track.get_best_text("tier3_text")
+
+            video_records.append({
+                "track_id": track_id,
+                "best_plate_number": best_tier1,
+                "best_tier1_text": best_tier1,
+                "best_tier2_text": best_tier2,
+                "best_tier3_text": best_tier3,
+                "first_frame": track.first_frame,
+                "last_frame": track.last_seen_frame,
+                "total_detections": len(track.detections_history),
+                "last_updated": time.time(),
+                "history": track.detections_history
+            })
+
+        # Save to output/processed_{video_name}_records.json
+        video_name_clean = file.filename.split('.')[0]
+        json_path = output_dir / f"processed_{video_name_clean}_records.json"
+        try:
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(video_records, f, indent=2, ensure_ascii=False)
+            print(f"[FASTAPI] Saved video records to {json_path}")
+        except Exception as e:
+            print(f"[FASTAPI] Error writing video records to {json_path}: {e}")
+
+        # Also append to global records.json
+        try:
+            json_file_rel = cfg.get("output", {}).get("json_file", "output/records.json")
+            json_file_abs = str(backend_root / json_file_rel)
+            save_json(video_records, json_file_abs)
+        except Exception as e:
+            print(f"[FASTAPI] Error appending video records to global records.json: {e}")
+
+        # We do NOT run an early unlink background task here. The files are safely deleted
+        # by the 15-minute background retention sweep thread.
         return FileResponse(
             path=str(temp_out_avi), 
             media_type="video/x-msvideo", 

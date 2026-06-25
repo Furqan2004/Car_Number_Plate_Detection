@@ -29,13 +29,21 @@ class PlateOCR:
         tier2_min_pct: float = 50.0,
         resize_min_dim: int = 1200,
         resize_max_dim: int = 4000,
+        use_cuda: bool = False,
     ):
         self.tier1_min_pct = tier1_min_pct
         self.tier2_min_pct = tier2_min_pct
         self.resize_min_dim = resize_min_dim
         self.resize_max_dim = resize_max_dim
-        self._engine = RapidOCR()
-        print("OCR Engine Created")
+        if use_cuda:
+            self._engine = RapidOCR(
+                det_use_cuda=True,
+                rec_use_cuda=True,
+                cls_use_cuda=True
+            )
+        else:
+            self._engine = RapidOCR()
+        print(f"OCR Engine Created (CUDA={use_cuda})")
 
     # ------------------------------------------------------------------ #
     #  public API                                                          #

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import "./App.css";
 
-const API_URL = import.meta.env.VITE_API_URL || "/api";
+const API_URL = "/api";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("dashboard");
@@ -16,6 +16,8 @@ export default function App() {
 
   // Realtime Stream State
   const [streaming, setStreaming] = useState(false);
+  const [isFinalizing, setIsFinalizing] = useState(false);
+  const [queueLength, setQueueLength] = useState(0);
   const [sessionId, setSessionId] = useState("");
   const [liveProcessedUrl, setLiveProcessedUrl] = useState(null);
   const [streamError, setStreamError] = useState(null);
@@ -24,7 +26,9 @@ export default function App() {
   const canvasRef = useRef(null);
   const streamIntervalRef = useRef(null);
   const streamTracksRef = useRef(null);
-  const isSendingFrameRef = useRef(false); // prevent frame piling / loss
+  const frameQueueRef = useRef([]);
+  const streamingRef = useRef(false);
+  const consumerActiveRef = useRef(false);
 
   // Video Upload State
   const [videoFile, setVideoFile] = useState(null);
@@ -100,9 +104,36 @@ export default function App() {
   // ────────────────────────────────────────────────────────────────────────────
   //  Realtime Stream Logic
   // ────────────────────────────────────────────────────────────────────────────
+  const setStreamingState = (val) => {
+    setStreaming(val);
+    streamingRef.current = val;
+  };
+
+  const captureFrame = () => {
+    if (!videoRef.current || !canvasRef.current) return;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext("2d");
+    
+    // Set canvas size matching video source
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    
+    // Draw video to canvas
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    
+    // Get base64 string
+    const base64Data = canvas.toDataURL("image/jpeg", 0.7);
+    frameQueueRef.current.push(base64Data);
+    setQueueLength(frameQueueRef.current.length);
+  };
+
   const startStreaming = async () => {
     try {
       setStreamError(null);
+      setIsFinalizing(false);
+      setQueueLength(0);
+      frameQueueRef.current = [];
       const sid = "session_" + Math.random().toString(36).substr(2, 9);
       setSessionId(sid);
       setLiveProcessedUrl(null);
@@ -117,103 +148,141 @@ export default function App() {
         videoRef.current.srcObject = stream;
       }
       
-      setStreaming(true);
+      setStreamingState(true);
       
-      // Start sending frames sequentially
-      // Frame rate: 10 frames per second
+      // Start capturing frames at 15 FPS (approx 67ms interval)
       streamIntervalRef.current = setInterval(() => {
-        captureAndSendFrame(sid);
-      }, 100);
+        captureFrame();
+      }, 67);
+
+      // Start processing queue in background
+      runConsumer(sid);
     } catch (err) {
       setStreamError("Camera access denied or unavailable: " + err.message);
     }
   };
 
-  const captureAndSendFrame = async (sid) => {
-    // If the previous frame fetch is still running, skip to avoid backing up frames
-    if (isSendingFrameRef.current) return;
-    if (!videoRef.current || !canvasRef.current) return;
+  const runConsumer = async (sid) => {
+    if (consumerActiveRef.current) return;
+    consumerActiveRef.current = true;
 
-    isSendingFrameRef.current = true;
-    
-    try {
-      const video = videoRef.current;
-      const canvas = canvasRef.current;
-      const ctx = canvas.getContext("2d");
-      
-      // Set canvas size matching video source
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
-      
-      // Draw video to canvas
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      
-      // Get base64 string
-      const base64Data = canvas.toDataURL("image/jpeg", 0.7);
+    const BATCH_SIZE = 5;
 
-      const response = await fetch(`${API_URL}/process-realtime-frame`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          image_base64: base64Data,
-          session_id: sid,
-          finalize: false
-        })
-      });
-
-      if (response.ok) {
-        const blob = await response.blob();
-        // Clean up previous blob URL to prevent memory leaks
-        if (liveProcessedUrl) {
-          URL.revokeObjectURL(liveProcessedUrl);
+    while (consumerActiveRef.current) {
+      const qLen = frameQueueRef.current.length;
+      
+      // If the queue is empty
+      if (qLen === 0) {
+        // If the user stopped the camera, we should break out to finalize the session
+        if (!streamingRef.current) {
+          break;
         }
-        setLiveProcessedUrl(URL.createObjectURL(blob));
+        // Otherwise wait a bit and check again
+        await new Promise(resolve => setTimeout(resolve, 50));
+        continue;
       }
-    } catch (err) {
-      console.error("Frame transmission error:", err);
-    } finally {
-      isSendingFrameRef.current = false;
+
+      // Extract batch of frames
+      const batch = frameQueueRef.current.splice(0, BATCH_SIZE);
+      setQueueLength(frameQueueRef.current.length);
+
+      // If user stopped camera and queue is now empty, we finalize in this request
+      const shouldFinalize = (!streamingRef.current && frameQueueRef.current.length === 0);
+
+      try {
+        const response = await fetch(`${API_URL}/process-realtime-batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            images_base64: batch,
+            session_id: sid,
+            finalize: shouldFinalize
+          })
+        });
+
+        if (!response.ok) {
+          throw new Error(`Server returned ${response.status}: ${response.statusText}`);
+        }
+
+        const blob = await response.blob();
+        
+        if (shouldFinalize) {
+          const videoUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = videoUrl;
+          a.download = `${sid}_processed.avi`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          
+          alert("Realtime session compiled successfully. AVI video downloaded!");
+          break;
+        } else {
+          // Update live preview URL (clean up old one first)
+          setLiveProcessedUrl(prev => {
+            if (prev) URL.revokeObjectURL(prev);
+            return URL.createObjectURL(blob);
+          });
+        }
+      } catch (err) {
+        console.error("Frame batch processing error:", err);
+        setStreamError("Frame batch processing error: " + err.message);
+        break;
+      }
     }
+
+    // If streaming stopped but we didn't call finalize inside the loop (e.g. queue was empty)
+    if (!streamingRef.current && consumerActiveRef.current) {
+      try {
+        const response = await fetch(`${API_URL}/process-realtime-batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            images_base64: [],
+            session_id: sid,
+            finalize: true
+          })
+        });
+
+        if (response.ok) {
+          const blob = await response.blob();
+          const videoUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = videoUrl;
+          a.download = `${sid}_processed.avi`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          
+          alert("Realtime session compiled successfully. AVI video downloaded!");
+        }
+      } catch (err) {
+        console.error("Finalizing empty stream error:", err);
+      }
+    }
+
+    consumerActiveRef.current = false;
+    setIsFinalizing(false);
+    setStreamingState(false);
   };
 
   const stopAndFinalizeStream = async () => {
-    if (!streaming) return;
+    if (!streamingRef.current) return;
     
-    // Stop capturing frames
-    clearInterval(streamIntervalRef.current);
+    // Stop capturing new frames
+    if (streamIntervalRef.current) {
+      clearInterval(streamIntervalRef.current);
+      streamIntervalRef.current = null;
+    }
     
     // Stop camera feed
     if (streamTracksRef.current) {
       streamTracksRef.current.getTracks().forEach(track => track.stop());
+      streamTracksRef.current = null;
     }
     
-    setStreaming(false);
-
-    try {
-      // Call finalize endpoint to compile and download video
-      const res = await fetch(`${API_URL}/finalize`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId })
-      });
-
-      if (!res.ok) throw new Error("Compilation failed");
-
-      const blob = await res.blob();
-      const videoUrl = URL.createObjectURL(blob);
-      
-      // Auto trigger download
-      const a = document.createElement("a");
-      a.href = videoUrl;
-      a.download = `${sessionId}_processed.avi`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      
-      alert("Realtime session compiled successfully. AVI video downloaded!");
-    } catch (err) {
-      alert("Error finalizing session: " + err.message);
-    }
+    setIsFinalizing(true);
+    setStreamingState(false);
   };
 
   // ────────────────────────────────────────────────────────────────────────────
@@ -467,7 +536,15 @@ export default function App() {
                   </div>
                   
                   <div className="flex gap-3">
-                    {!streaming ? (
+                    {isFinalizing ? (
+                      <button
+                        disabled
+                        className="bg-yellow-600/80 text-white px-6 py-3 rounded-lg font-bold text-sm transition-all flex items-center gap-2 cursor-not-allowed"
+                      >
+                        <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                        Finalizing ({queueLength} left)
+                      </button>
+                    ) : !streaming ? (
                       <button
                         onClick={startStreaming}
                         className="bg-green-600 hover:bg-green-700 text-white px-6 py-3 rounded-lg font-bold text-sm transition-all"
@@ -477,9 +554,14 @@ export default function App() {
                     ) : (
                       <button
                         onClick={stopAndFinalizeStream}
-                        className="bg-red-600 hover:bg-red-700 text-white px-6 py-3 rounded-lg font-bold text-sm transition-all animate-pulse"
+                        className="bg-red-600 hover:bg-red-700 text-white px-6 py-3 rounded-lg font-bold text-sm transition-all animate-pulse flex items-center gap-2"
                       >
-                        Stop & Download Video
+                        <span>Stop & Download Video</span>
+                        {queueLength > 0 && (
+                          <span className="bg-red-800 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">
+                            Queue: {queueLength}
+                          </span>
+                        )}
                       </button>
                     )}
                   </div>
@@ -506,10 +588,19 @@ export default function App() {
                   </div>
 
                   {/* Processed Feed Renders */}
-                  <div className="bg-[#0a0c10] border border-gray-800 p-4 rounded-xl flex flex-col items-center justify-center min-h-[300px]">
+                  <div className="bg-[#0a0c10] border border-gray-800 p-4 rounded-xl flex flex-col items-center justify-center min-h-[300px] relative">
                     <span className="text-xs text-gray-500 uppercase tracking-wider mb-2 font-semibold">Realtime Annotated Stream</span>
                     {liveProcessedUrl ? (
-                      <img src={liveProcessedUrl} alt="Annotated Feed" className="w-full max-h-[400px] rounded-lg object-cover" />
+                      <>
+                        <img src={liveProcessedUrl} alt="Annotated Feed" className="w-full max-h-[400px] rounded-lg object-cover" />
+                        {isFinalizing && (
+                          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm flex flex-col items-center justify-center gap-2 rounded-xl">
+                            <div className="w-8 h-8 border-3 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                            <span className="text-xs text-blue-400 font-bold uppercase tracking-wider">Compiling AVI Video...</span>
+                            <span className="text-[11px] text-gray-400">{queueLength} remaining frames in batch queue</span>
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <div className="text-sm text-gray-600">Camera stream offline...</div>
                     )}

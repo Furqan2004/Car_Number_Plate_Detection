@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.vite/
+Car_Number_Frontend.zip
+.dockerignore
+Dockerfile

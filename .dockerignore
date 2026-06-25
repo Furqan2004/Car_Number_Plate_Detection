@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+.dockerignore
+**/node_modules/
+**/.venv/
+**/__pycache__/
+**/.vite/
+backend/output/
+backend/temp_in_*
+backend/temp_out_*
+backend/Backend_Car_Number.zip
+frontend/Car_Number_Frontend.zip
+frontend/dist/

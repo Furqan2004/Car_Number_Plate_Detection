@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+output/
+temp_in_*
+temp_out_*
+Backend_Car_Number.zip
+.dockerignore
+Dockerfile

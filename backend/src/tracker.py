@@ -130,9 +130,8 @@ class TrackedPlate:
     def get_best_text(self, tier_key: str) -> str:
         """
         Selects the best text for the given tier based on:
-        1. Largest text length (number of characters)
-        2. Most frequent occurrence (accuracy check)
-        3. Tie-breaker: Highest average OCR confidence
+        1. Most frequent occurrence (highest appearance / frequency count)
+        2. Tie-breaker: Highest average OCR confidence
         """
         values = []
         for ocr in self.ocr_history:
@@ -145,19 +144,15 @@ class TrackedPlate:
         if not values:
             return ""
 
-        # 1. Pick the largest length
-        max_len = max(len(v) for v in values)
-        max_len_values = [v for v in values if len(v) == max_len]
-
-        # 2. Find most frequent string of this max length
-        counts = Counter(max_len_values)
+        # 1. Find most frequent string (highest appearance)
+        counts = Counter(values)
         max_count = counts.most_common(1)[0][1]
         candidates = [val for val, count in counts.most_common() if count == max_count]
 
         if len(candidates) == 1:
             return candidates[0]
 
-        # 3. Tie-breaker: Choose the one with the highest average confidence score in OCR
+        # 2. Tie-breaker: Choose the one with the highest average confidence score in OCR
         tier_num = 1
         if "tier2" in tier_key:
             tier_num = 2
