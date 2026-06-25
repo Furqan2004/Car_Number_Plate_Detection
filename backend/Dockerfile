@@ -25,7 +25,8 @@ WORKDIR /app
 COPY pyproject.toml .
 
 # Install dependencies using uv sync to system python
-RUN uv pip install --system --no-cache -r <(uv pip compile pyproject.toml)
+RUN uv pip compile pyproject.toml -o requirements.txt && \
+    uv pip install --system --no-cache -r requirements.txt
 
 # Copy the rest of the application
 COPY . .
